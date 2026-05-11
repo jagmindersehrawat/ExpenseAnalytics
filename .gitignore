@@ -23,3 +23,6 @@ Thumbs.db
 # Env
 .env
 .env.local
+
+# ChromaDB vector store (rebuilt from PDFs at startup)
+backend/.chroma_db/

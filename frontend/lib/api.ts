@@ -245,6 +245,13 @@ export const api = {
       "POST",
       { messages, monthly_expense: monthlyExpense, passive_income_sources: passiveIncomeSources }
     ),
+
+  financeQA: (question: string) =>
+    fetchApi<{ answer: string; sources: { source: string; relevance: number }[] }>(
+      "/api/finance-qa",
+      "POST",
+      { question }
+    ),
 };
 
 // ---------- Helpers ----------

@@ -22,6 +22,7 @@ from analytics_engine import (
 )
 from ollama_service import categorize_transactions, check_ollama_status
 from retirement_chat import chat_with_retirement_bot
+from rag_service import index_documents, answer_finance_question
 
 # ---------------------------------------------------------------------------
 # App setup
@@ -52,6 +53,10 @@ async def startup():
     print(f"Reading user IDs from {CSV_PATH}...")
     user_ids = load_user_ids(CSV_PATH)
     print(f"Found {len(user_ids)} unique users. Server ready — data loads per user on demand.")
+    # Index NISM documents for RAG
+    print("Indexing knowledge base documents...")
+    index_documents()
+    print("Knowledge base ready.")
 
 
 def _get_user_df(user_id: int):
@@ -216,3 +221,18 @@ async def latest_monthly_expense(user_id: int, account_id: str = Query(None)):
         latest = monthly[-2] if len(monthly) > 1 else monthly[-1]
         return {"month": latest["month"], "total_expense": latest["total"]}
     return {"month": None, "total_expense": 0}
+
+
+# ---------------------------------------------------------------------------
+# Personal Finance Q&A (RAG)
+# ---------------------------------------------------------------------------
+
+class FinanceQuestion(BaseModel):
+    question: str
+
+
+@app.post("/api/finance-qa")
+async def finance_qa(req: FinanceQuestion):
+    """Answer personal finance questions using the NISM knowledge base."""
+    result = await answer_finance_question(req.question)
+    return result
