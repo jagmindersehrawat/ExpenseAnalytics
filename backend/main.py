@@ -23,6 +23,7 @@ from analytics_engine import (
 from ollama_service import categorize_transactions, check_ollama_status
 from retirement_chat import chat_with_retirement_bot
 from rag_service import index_documents, answer_finance_question
+from training_store import save_user_correction, get_training_stats
 
 # ---------------------------------------------------------------------------
 # App setup
@@ -164,6 +165,73 @@ async def tag_transaction(transaction_id: int, category: str = Query(...),
 async def ollama_status():
     """Check Ollama connection status."""
     return await check_ollama_status()
+
+
+# ---------------------------------------------------------------------------
+# Save User Corrections (for training)
+# ---------------------------------------------------------------------------
+
+class CorrectionItem(BaseModel):
+    transaction_id: int
+    narration: str = ""
+    amount: float = 0
+    transaction_type: str = ""
+    transaction_mode: str = ""
+    ai_category: str = ""
+    ai_sub_category: str = ""
+    user_category: str
+    user_sub_category: str = ""
+
+
+class BulkSaveRequest(BaseModel):
+    corrections: list[CorrectionItem]
+
+
+@app.post("/api/users/{user_id}/save-corrections")
+async def save_corrections(user_id: int, req: BulkSaveRequest):
+    """
+    Save user-edited categorizations. Updates in-memory data AND stores
+    corrections for few-shot training of future AI categorizations.
+    """
+    saved = []
+    for item in req.corrections:
+        # Update in-memory transaction data
+        for uid, df in user_cache.items():
+            mask = df["id"] == item.transaction_id
+            if mask.sum() > 0:
+                df.loc[mask, "category"] = item.user_category
+                df.loc[mask, "sub_category"] = item.user_sub_category
+                df.loc[mask, "expense_bucket"] = EXPENSE_BUCKET_MAP.get(
+                    item.user_category, "Uncategorized"
+                )
+                break
+
+        # Save correction for training
+        correction = save_user_correction(
+            transaction_id=item.transaction_id,
+            narration=item.narration,
+            amount=item.amount,
+            transaction_type=item.transaction_type,
+            transaction_mode=item.transaction_mode,
+            ai_category=item.ai_category,
+            ai_sub_category=item.ai_sub_category,
+            user_category=item.user_category,
+            user_sub_category=item.user_sub_category,
+            user_id=user_id,
+        )
+        saved.append(correction)
+
+    return {
+        "success": True,
+        "saved_count": len(saved),
+        "message": f"Saved {len(saved)} categorizations. AI will learn from your corrections.",
+    }
+
+
+@app.get("/api/training-stats")
+async def training_stats():
+    """Get stats about user training data."""
+    return get_training_stats()
 
 
 @app.get("/api/health")

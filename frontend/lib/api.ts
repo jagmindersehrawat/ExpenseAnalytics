@@ -144,6 +144,18 @@ export interface LlmSuggestion {
   error?: string;
 }
 
+export interface CorrectionItem {
+  transaction_id: number;
+  narration: string;
+  amount: number;
+  transaction_type: string;
+  transaction_mode: string;
+  ai_category: string;
+  ai_sub_category: string;
+  user_category: string;
+  user_sub_category: string;
+}
+
 export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
@@ -225,6 +237,18 @@ export const api = {
     fetchApi<{ success: boolean }>(
       `/api/transactions/${txnId}/tag?category=${encodeURIComponent(category)}&sub_category=${encodeURIComponent(subCategory)}`,
       "POST"
+    ),
+
+  saveCorrections: (userId: number, corrections: CorrectionItem[]) =>
+    fetchApi<{ success: boolean; saved_count: number; message: string }>(
+      `/api/users/${userId}/save-corrections`,
+      "POST",
+      { corrections }
+    ),
+
+  getTrainingStats: () =>
+    fetchApi<{ total_entries: number; corrections: number; confirmations: number }>(
+      "/api/training-stats"
     ),
 
   getOllamaStatus: () => fetchApi<{ status: string; models?: string[] }>("/api/ollama/status"),

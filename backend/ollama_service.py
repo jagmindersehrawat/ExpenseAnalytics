@@ -6,6 +6,7 @@ Uses local Ollama instance with mistral-nemo model.
 import httpx
 import json
 import re
+from training_store import get_training_examples
 
 OLLAMA_URL = "http://localhost:11434"
 MODEL = "mistral-nemo:latest"
@@ -61,12 +62,30 @@ async def categorize_transactions(transactions: list[dict]) -> list[dict]:
         for i, t in enumerate(transactions[:20])  # Limit batch size
     ])
 
+    # Build few-shot examples from user corrections
+    training_examples = get_training_examples(limit=10)
+    few_shot_section = ""
+    if training_examples:
+        examples_text = "\n".join([
+            f"  - Narration: \"{ex['narration']}\", Amount: ₹{ex['amount']}, "
+            f"Type: {ex['transaction_type']} → Category: \"{ex['user_category']}\", "
+            f"Sub-category: \"{ex['user_sub_category']}\""
+            for ex in training_examples
+        ])
+        few_shot_section = f"""
+
+IMPORTANT: The user has previously corrected these categorizations. Use them as reference:
+{examples_text}
+
+Learn from these corrections and apply similar logic to new transactions."""
+
     prompt = f"""You are a financial transaction categorizer for Indian bank accounts.
 Analyze each transaction and suggest the most appropriate category and sub-category.
 
 Valid categories: {json.dumps(VALID_CATEGORIES)}
 
 Valid sub-categories: {json.dumps(VALID_SUB_CATEGORIES)}
+{few_shot_section}
 
 Transactions to categorize:
 {txn_text}

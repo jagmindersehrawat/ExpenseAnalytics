@@ -1,71 +1,16 @@
 """
-Retirement Goal Chatbot — Pure LLM driven.
-The LLM collects all parameters and outputs a PARAMS block when ready.
-We parse it and compute the corpus.
+Retirement Goal Chatbot — LLM with Tool Calling.
+The LLM converses naturally and calls the corpus calculator tool when ready.
 """
 
 import httpx
 import json
-import re
 from typing import Optional
 
-#OLLAMA_URL = "http://localhost:11434"
-#MODEL = "llama3.1:8b"
+from corpus_calculator import compute_retirement_corpus, TOOL_DEFINITION
 
 OLLAMA_URL = "http://localhost:11434"
 MODEL = "llama3.1:8b"
-
-
-def compute_retirement_corpus(
-    monthly_expense: float,
-    current_age: int,
-    retirement_age: int,
-    life_expectancy: int,
-    inflation_rate: float = 0.06,
-    post_retirement_return: float = 0.07,
-    monthly_post_retire_income: float = 0.0,
-    income_growth_rate: float = 0.05,
-    lump_sum_at_retirement: float = 0.0,
-) -> dict:
-    annual_expense = monthly_expense * 12
-    years_to_retire = retirement_age - current_age
-    years_in_retirement = life_expectancy - retirement_age
-
-    future_annual_expense = annual_expense * ((1 + inflation_rate) ** years_to_retire)
-    future_annual_income = (monthly_post_retire_income * 12) * ((1 + income_growth_rate) ** years_to_retire)
-    net_future_annual_expense = max(future_annual_expense - future_annual_income, 0)
-
-    real_rate = (1 + post_retirement_return) / (1 + inflation_rate) - 1
-
-    if real_rate == 0:
-        gross_corpus = net_future_annual_expense * years_in_retirement
-    else:
-        pv_annuity = (1 - (1 + real_rate) ** (-years_in_retirement)) / real_rate
-        gross_corpus = net_future_annual_expense * pv_annuity * (1 + real_rate)
-
-    net_corpus = max(gross_corpus - lump_sum_at_retirement, 0)
-
-    return {
-        "monthly_expense": round(monthly_expense, 2),
-        "annual_expense": round(annual_expense, 2),
-        "current_age": current_age,
-        "retirement_age": retirement_age,
-        "life_expectancy": life_expectancy,
-        "years_to_retire": years_to_retire,
-        "years_in_retirement": years_in_retirement,
-        "inflation_rate": inflation_rate,
-        "post_retirement_return": post_retirement_return,
-        "future_annual_expense": round(future_annual_expense, 2),
-        "future_monthly_expense": round(future_annual_expense / 12, 2),
-        "monthly_post_retire_income": round(monthly_post_retire_income, 2),
-        "income_growth_rate": income_growth_rate,
-        "future_annual_income": round(future_annual_income, 2),
-        "net_future_annual_expense": round(net_future_annual_expense, 2),
-        "lump_sum_at_retirement": round(lump_sum_at_retirement, 2),
-        "gross_corpus": round(gross_corpus, 2),
-        "net_corpus": round(net_corpus, 2),
-        "retirement_corpus": round(net_corpus, 2),
-    }
 
 
 def _fmt(n: float) -> str:
@@ -79,28 +24,29 @@ def _fmt(n: float) -> str:
         return "₹%.0f" % n
 
 
-SYSTEM_PROMPT = """You are an Indian financial advisor. Help the user calculate their retirement corpus.
+SYSTEM_PROMPT = """You are an Indian financial advisor helping plan a retirement corpus.
 
 User's monthly expense from bank data: ₹{monthly_expense}. {passive_income_context}
 
-Collect these values (ask one at a time, 1-2 sentences max):
-1. monthly_expense (confirm ₹{monthly_expense} or get new value)
+Your job: collect these values through natural conversation (1-2 sentences per reply):
+1. monthly_expense — confirm ₹{monthly_expense} or get a different amount
 2. current_age
-3. retirement_age
-4. inflation_rate (suggest 6%)
-5. life_expectancy (suggest 85)
-6. monthly_post_retire_income (pension/rent, 0 if none)
-7. income_growth_rate (suggest 5%, skip if income=0)
-8. lump_sum_at_retirement (gratuity/PF/inheritance, 0 if none)
+3. retirement_age — age they STOP working (typically 55-65, NOT life expectancy)
+4. inflation_rate — suggest 6% default
+5. life_expectancy — how long they expect to LIVE (typically 80-90, suggest 85). Must be GREATER than retirement_age.
+6. monthly_post_retire_income — pension/rent in today's value, 0 if none
+7. income_growth_rate — suggest 5% default, skip if income is 0
+8. lump_sum_at_retirement — gratuity/PF/inheritance, 0 if none
 
 Rules:
-- 1-2 sentences only per reply
-- Indian context: ₹, lakh, crore
-- Number interpretation: 1.5L = 1.5 lakh = ₹1,50,000. 50K = ₹50,000. 1Cr = ₹1,00,00,000.
-- When ALL values collected, end your message with exactly:
-PARAMS:{{"monthly_expense":<num>,"current_age":<num>,"retirement_age":<num>,"inflation_rate":<decimal>,"life_expectancy":<num>,"monthly_post_retire_income":<num>,"income_growth_rate":<decimal>,"lump_sum_at_retirement":<num>}}
-- All amounts in PARAMS must be in rupees (not lakhs). Example: 1.5L = 150000, 30 lakh = 3000000
-- Do NOT calculate the corpus yourself"""
+- Keep replies to 1-2 sentences. Ask ONE thing at a time.
+- retirement_age and life_expectancy are DIFFERENT. retirement_age is when you stop working. life_expectancy is when you expect to die. Always: retirement_age < life_expectancy.
+- Indian context: ₹, lakh, crore. 1.5L = 1.5 lakh = 150000 rupees.
+- All amounts passed to the tool must be in RUPEES (not lakhs). 1.5L = 150000, 30 lakh = 3000000.
+- inflation_rate and income_growth_rate are decimals: 6% = 0.06, 5% = 0.05.
+- Do NOT call the tool until you have confirmed ALL of: monthly_expense, current_age, retirement_age, life_expectancy, monthly_post_retire_income, and lump_sum_at_retirement.
+- If you don't have all values yet, just ask the next question. Do NOT call the tool.
+- Do NOT calculate anything yourself — only use the tool when ready."""
 
 
 async def chat_with_retirement_bot(
@@ -110,7 +56,7 @@ async def chat_with_retirement_bot(
 ) -> dict:
     sources = passive_income_sources or []
 
-    # First message — fixed greeting
+    # First message — fixed greeting (no LLM call needed)
     if len(messages) <= 1:
         greeting = (
             "Namaste! I'll help you plan your retirement corpus. "
@@ -137,11 +83,13 @@ async def chat_with_retirement_bot(
 
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
+            # Call Ollama with tools
             response = await client.post(
                 f"{OLLAMA_URL}/api/chat",
                 json={
                     "model": MODEL,
                     "messages": ollama_messages,
+                    "tools": [TOOL_DEFINITION],
                     "stream": False,
                     "options": {"temperature": 0.2, "num_predict": 300},
                 },
@@ -151,25 +99,43 @@ async def chat_with_retirement_bot(
                 return {"reply": "Sorry, couldn't connect to AI. Please try again.", "calculation": None}
 
             result = response.json()
-            reply = result.get("message", {}).get("content", "").strip()
+            message = result.get("message", {})
+            reply = message.get("content", "").strip()
+            tool_calls = message.get("tool_calls", [])
 
-            # Check for PARAMS block
-            params = _extract_params(reply)
-            if params:
-                try:
-                    corpus = compute_retirement_corpus(**params)
-                    # Remove PARAMS line from reply
-                    reply = re.sub(r'PARAMS:\{.*\}', '', reply).strip()
-                    reply = re.sub(r'```.*?```', '', reply, flags=re.DOTALL).strip()
-                    summary = _format_corpus_result(corpus)
-                    reply = (reply + "\n\n" + summary) if reply else summary
-                    return {"reply": reply, "calculation": corpus}
-                except Exception as e:
-                    return {"reply": reply + "\n\n⚠️ Calculation error: %s" % str(e), "calculation": None}
+            # If LLM made a tool call, execute it
+            if tool_calls:
+                for tc in tool_calls:
+                    fn = tc.get("function", {})
+                    if fn.get("name") == "compute_retirement_corpus":
+                        args = fn.get("arguments", {})
+                        print("[RETIREMENT CHAT] Tool call with args: %s" % json.dumps(args))
 
-            # Clean any partial/malformed JSON the LLM might have produced
-            reply = re.sub(r'PARAMS:\{.*', '', reply).strip()
-            return {"reply": reply, "calculation": None}
+                        # Validate and normalize args
+                        try:
+                            params = _normalize_params(args)
+                            corpus_result = compute_retirement_corpus(**params)
+                            summary = _format_corpus_result(corpus_result)
+
+                            # Build final reply
+                            if reply:
+                                final_reply = reply + "\n\n" + summary
+                            else:
+                                final_reply = summary
+
+                            return {"reply": final_reply, "calculation": corpus_result}
+                        except Exception as e:
+                            # Tool call failed (incomplete params) — retry without tools
+                            print("[RETIREMENT CHAT] Tool call failed: %s. Retrying without tools." % str(e))
+                            return await _chat_without_tools(ollama_messages)
+
+            # No tool call — just return the conversational reply
+            # But check if reply looks like raw JSON (LLM leaked tool call as text)
+            if reply.startswith("{") or reply.startswith("["):
+                print("[RETIREMENT CHAT] LLM leaked raw JSON. Retrying without tools.")
+                return await _chat_without_tools(ollama_messages)
+
+            return {"reply": reply or "Could you please provide that information?", "calculation": None}
 
     except httpx.ConnectError:
         return {"reply": "Cannot connect to Ollama. Is it running?", "calculation": None}
@@ -177,58 +143,34 @@ async def chat_with_retirement_bot(
         return {"reply": "Something went wrong: %s" % str(e), "calculation": None}
 
 
-def _extract_params(text: str) -> Optional[dict]:
-    """Extract PARAMS JSON from LLM response."""
-    # Look for PARAMS:{...}
-    m = re.search(r'PARAMS:\s*(\{[^}]+\})', text)
-    if m:
-        try:
-            data = json.loads(m.group(1))
-            return _validate(data)
-        except json.JSONDecodeError:
-            pass
+def _normalize_params(args: dict) -> dict:
+    """Normalize and validate tool call arguments."""
+    params = {
+        "monthly_expense": float(args["monthly_expense"]),
+        "current_age": int(args["current_age"]),
+        "retirement_age": int(args["retirement_age"]),
+        "life_expectancy": int(args["life_expectancy"]),
+        "inflation_rate": float(args.get("inflation_rate") or 0.06),
+        "monthly_post_retire_income": float(args.get("monthly_post_retire_income") or 0),
+        "income_growth_rate": float(args.get("income_growth_rate") or 0.05),
+        "lump_sum_at_retirement": float(args.get("lump_sum_at_retirement") or 0),
+    }
 
-    # Fallback: any JSON with monthly_expense key
-    m = re.search(r'\{[^{}]*"monthly_expense"\s*:[^{}]*\}', text)
-    if m:
-        try:
-            data = json.loads(m.group())
-            return _validate(data)
-        except json.JSONDecodeError:
-            pass
+    # Fix rates if given as percentages
+    if params["inflation_rate"] > 1:
+        params["inflation_rate"] /= 100
+    if params["income_growth_rate"] > 1:
+        params["income_growth_rate"] /= 100
 
-    return None
+    # Sanity checks
+    if params["current_age"] >= params["retirement_age"]:
+        raise ValueError("Current age must be less than retirement age")
+    if params["retirement_age"] >= params["life_expectancy"]:
+        raise ValueError("Retirement age must be less than life expectancy")
+    if params["monthly_expense"] <= 0:
+        raise ValueError("Monthly expense must be positive")
 
-
-def _validate(data: dict) -> Optional[dict]:
-    required = ["monthly_expense", "current_age", "retirement_age", "life_expectancy"]
-    for k in required:
-        if k not in data:
-            return None
-    try:
-        r = {
-            "monthly_expense": float(data["monthly_expense"]),
-            "current_age": int(data["current_age"]),
-            "retirement_age": int(data["retirement_age"]),
-            "life_expectancy": int(data["life_expectancy"]),
-            "inflation_rate": float(data.get("inflation_rate") or 0.06),
-            "monthly_post_retire_income": float(data.get("monthly_post_retire_income") or 0),
-            "income_growth_rate": float(data.get("income_growth_rate") or 0.05),
-            "lump_sum_at_retirement": float(data.get("lump_sum_at_retirement") or 0),
-        }
-        if r["inflation_rate"] > 1:
-            r["inflation_rate"] /= 100
-        if r["income_growth_rate"] > 1:
-            r["income_growth_rate"] /= 100
-        if r["current_age"] >= r["retirement_age"]:
-            return None
-        if r["retirement_age"] >= r["life_expectancy"]:
-            return None
-        if r["monthly_expense"] <= 0:
-            return None
-        return r
-    except (ValueError, TypeError):
-        return None
+    return params
 
 
 def _format_corpus_result(r: dict) -> str:
@@ -267,3 +209,28 @@ def _format_corpus_result(r: dict) -> str:
     lines.append("")
     lines.append("Would you like to recalculate with different assumptions?")
     return "\n".join(lines)
+
+
+async def _chat_without_tools(ollama_messages: list) -> dict:
+    """Retry the LLM call without tools so it just converses."""
+    try:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            response = await client.post(
+                f"{OLLAMA_URL}/api/chat",
+                json={
+                    "model": MODEL,
+                    "messages": ollama_messages,
+                    "stream": False,
+                    "options": {"temperature": 0.2, "num_predict": 150},
+                },
+            )
+            if response.status_code == 200:
+                result = response.json()
+                reply = result.get("message", {}).get("content", "").strip()
+                # Clean any JSON that leaked
+                if reply.startswith("{") or reply.startswith("["):
+                    reply = "What is your current age?"
+                return {"reply": reply or "Could you tell me your current age?", "calculation": None}
+    except Exception:
+        pass
+    return {"reply": "Could you tell me your current age?", "calculation": None}
